@@ -18,6 +18,26 @@ import (
     "time"
 )
 
+// Pre-compiled regex patterns for performance optimization
+var (
+    regexPrefix   = regexp.MustCompile(`^0+e`)
+    regexValidate = regexp.MustCompile(`^(0+e)([0-9]*)$`)
+)
+
+// Memory pool for byte slices to reduce allocations
+var bytePool = sync.Pool{
+    New: func() interface{} {
+        return make([]byte, 0, 64) // Pre-allocate capacity for typical use
+    },
+}
+
+// String builder pool for efficient string concatenation
+var stringBuilderPool = sync.Pool{
+    New: func() interface{} {
+        return &strings.Builder{}
+    },
+}
+
 // HashType definition - supported hash types
 type HashType string
 
@@ -98,7 +118,7 @@ func calculateHash(input string, hashType HashType) string {
     }
 }
 
-// Hash validation - does it start with "0e" or "00e" and continue with only digits?
+// Optimized hash validation using pre-compiled regex
 func isValidHash(hash string, hashType HashType) bool {
     // For MD5 and derivatives (new hash algorithms can be added)
     if hashType == MD5 || hashType == MD5_MD5 || 
@@ -106,12 +126,12 @@ func isValidHash(hash string, hashType HashType) bool {
        hashType == SHA256 || hashType == SHA256_SHA256 || 
        hashType == CRC32 {
         // Does it start with "0e" or any number of 0s followed by e (e.g., "00e", "000e", etc.)?
-        if !regexp.MustCompile(`^0+e`).MatchString(hash) {
+        if !regexPrefix.MatchString(hash) {
             return false
         }
 
         // The part after the prefix must consist only of digits
-        parts := regexp.MustCompile(`^(0+e)([0-9]*)$`).FindStringSubmatch(hash)
+        parts := regexValidate.FindStringSubmatch(hash)
         if len(parts) < 3 || parts[2] == "" {
             return false
         }
@@ -122,13 +142,44 @@ func isValidHash(hash string, hashType HashType) bool {
     return false
 }
 
-// Random string generation - more efficient algorithm
+// Optimized random string generation using memory pool
 func randomString(length int, charset string) string {
-    b := make([]byte, length)
+    // Get byte slice from pool
+    b := bytePool.Get().([]byte)
+    defer bytePool.Put(b[:0]) // Reset and return to pool
+    
+    // Ensure capacity
+    if cap(b) < length {
+        b = make([]byte, length)
+    } else {
+        b = b[:length]
+    }
+    
+    // Generate random bytes
     for i := range b {
         b[i] = charset[rand.Intn(len(charset))]
     }
+    
     return string(b)
+}
+
+// Optimized string concatenation using string builder pool
+func buildKey(baseString, randomPart string, prependRandom bool) string {
+    builder := stringBuilderPool.Get().(*strings.Builder)
+    defer func() {
+        builder.Reset()
+        stringBuilderPool.Put(builder)
+    }()
+    
+    if prependRandom {
+        builder.WriteString(randomPart)
+        builder.WriteString(baseString)
+    } else {
+        builder.WriteString(baseString)
+        builder.WriteString(randomPart)
+    }
+    
+    return builder.String()
 }
 
 // Worker function
@@ -153,14 +204,8 @@ func worker(id int, wg *sync.WaitGroup, resultChan chan<- struct {
             randomLength := localRand.Intn(cfg.maxLength-cfg.minLength+1) + cfg.minLength
             randomPart := randomString(randomLength, cfg.charset)
             
-            // Use random part as suffix or prefix according to config
-            var key string
-            if cfg.prependRandom {
-                key = randomPart + cfg.baseString // random + baseString (prefix mode)
-            } else {
-                key = cfg.baseString + randomPart // baseString + random (suffix mode)
-            }
-
+            // Use optimized key building
+            key := buildKey(cfg.baseString, randomPart, cfg.prependRandom)
             hash := calculateHash(key, cfg.hashType)
 
             select {
@@ -265,13 +310,8 @@ func checkMode(cfg Config) error {
     
     input = strings.TrimSpace(input)
     
-    var fullString string
-    if cfg.prependRandom {
-        fullString = input + cfg.baseString
-    } else {
-        fullString = cfg.baseString + input
-    }
-    
+    // Use optimized key building
+    fullString := buildKey(cfg.baseString, input, cfg.prependRandom)
     hash := calculateHash(fullString, cfg.hashType)
     
     fmt.Printf("\nString: %s\n", fullString)
@@ -279,11 +319,11 @@ func checkMode(cfg Config) error {
     
     if isValidHash(hash, cfg.hashType) {
         fmt.Println("\n🎉 This string creates a valid type juggling vulnerability!")
-        fmt.Println("Hash starts with '" + regexp.MustCompile(`^(0+e)`).FindString(hash) + "' and continues with only digits.")
+        fmt.Println("Hash starts with '" + regexPrefix.FindString(hash) + "' and continues with only digits.")
         fmt.Println("This hash would be evaluated as the number '0' in languages like PHP due to type juggling.")
-    } else if regexp.MustCompile(`^0+e`).MatchString(hash) {
+    } else if regexPrefix.MatchString(hash) {
         fmt.Println("\n❌ This string does not create a type juggling vulnerability.")
-        fmt.Println("Hash starts with '" + regexp.MustCompile(`^(0+e)`).FindString(hash) + "', but doesn't continue with only digits.")
+        fmt.Println("Hash starts with '" + regexPrefix.FindString(hash) + "', but doesn't continue with only digits.")
     } else {
         fmt.Println("\n❌ This string does not create a type juggling vulnerability.")
         fmt.Println("Hash doesn't start with '0e' or similar pattern.")
@@ -412,17 +452,21 @@ func runJugglingFinder(cfg Config) {
         go worker(i, &wg, resultChan, stopChan, statusChan, cfg)
     }
     
-    // Process monitor - tqdm-like progress indicator
+    // Optimized process monitor with reduced update frequency
     go func() {
         hashCount := 0
         lastHashCount := 0
         startTime := time.Now()
         lastKey := ""
         lastHash := ""
-        ticker := time.NewTicker(100 * time.Millisecond)
+        ticker := time.NewTicker(500 * time.Millisecond) // Reduced from 100ms to 500ms
         statusTicker := time.NewTicker(30 * time.Second) // Show statistics every 30 seconds
         defer ticker.Stop()
         defer statusTicker.Stop()
+
+        // Pre-allocate strings to avoid repeated allocations
+        var displayKey string
+        var progressBar string
 
         for {
             select {
@@ -436,15 +480,16 @@ func runJugglingFinder(cfg Config) {
                 elapsed := time.Since(startTime)
                 hps := float64(hashCount) / elapsed.Seconds()
                 
-                // Shortened key (if too long)
-                displayKey := lastKey
+                // Shortened key (if too long) - reuse variable
+                displayKey = lastKey
                 if len(displayKey) > 25 {
                     displayKey = displayKey[:22] + "..."
                 }
                 
-                // Progress bar
-                progressBar := "[" + strings.Repeat("=", min(hashCount/1000000, 20)) + 
-                    strings.Repeat(" ", max(0, 20-hashCount/1000000)) + "]"
+                // Progress bar - more efficient construction
+                progressChars := min(hashCount/1000000, 20)
+                progressBar = "[" + strings.Repeat("=", progressChars) + 
+                    strings.Repeat(" ", max(0, 20-progressChars)) + "]"
                 
                 // Single line progress indicator
                 clearLine()
